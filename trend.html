@@ -132,9 +132,12 @@
 .update-tl .utl-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
 .update-tl .utl-dot.ok{background:#2e7d32}
 .update-tl .utl-dot.fail{background:#b3261e}
+.update-tl .utl-dot.lag{background:#b26a00}
 .update-tl .utl-tag{font-weight:700;font-size:12px}
 .update-tl .utl-tag.ok{color:#2e7d32}
 .update-tl .utl-tag.fail{color:#b3261e}
+/* 数据滞后：比「正常」更刺眼、比「异常」轻，提示的是平台没按时投递而非数据出错 */
+.update-tl .utl-tag.lag{color:#b26a00}
 .update-tl .utl-sep{opacity:.35;margin:0 2px}
 .update-tl .utl-time{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink,#1d1b16)}
 /* 源表日期异常标记：琥珀色胶囊，不抢正常状态条的视觉层次，但一眼能看到 */
@@ -1842,6 +1845,29 @@
     }
     window.refreshSyncMeta = refreshSyncMeta;
 
+    // 北京时间的「此刻」与「本应已完整拿到的最后一天」。
+    // 主播最后一班 2 点前收工，所以 02:00 之前昨天还不完整，应到前天。
+    // 与后端 expected_cutoff_date() 同一规则，前端只用于提示，不改数据。
+    function beijingNowParts() {
+      const d = new Date(Date.now() + 8 * 3600 * 1000);
+      return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours() };
+    }
+
+    function expectedCutoff() {
+      const p = beijingNowParts();
+      const lag = p.h >= 2 ? 1 : 2;
+      return new Date(Date.UTC(p.y, p.m - 1, p.d) - lag * 86400000).toISOString().slice(0, 10);
+    }
+
+    // 数据落后几天：0 = 正常（已含本应完整的那一天）
+    function lagDaysOf(meta) {
+      if (!meta || meta.status === 'fail' || !meta.dataCutoff) return 0;
+      const cut = String(meta.dataCutoff).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cut)) return 0;
+      const ms = Date.parse(expectedCutoff() + 'T00:00:00Z') - Date.parse(cut + 'T00:00:00Z');
+      return Math.max(0, Math.round(ms / 86400000));
+    }
+
     function applySyncMeta(meta) {
       if (!meta) return;
       const timeEl = document.querySelector('.utl-time');
@@ -1856,8 +1882,26 @@
         if (parts.length) noteEl.textContent = parts.join(' · ');
       }
       if (tagEl) {
-        tagEl.textContent = meta.status === 'fail' ? '同步异常' : '数据正常';
-        tagEl.className = 'utl-tag ' + (meta.status === 'fail' ? 'fail' : 'ok');
+        const lag = lagDaysOf(meta);
+        const dotEl = document.querySelector('.utl-bar .utl-dot');
+        if (meta.status === 'fail') {
+          tagEl.textContent = '同步异常';
+          tagEl.className = 'utl-tag fail';
+          tagEl.title = '';
+          if (dotEl) dotEl.className = 'utl-dot fail';
+        } else if (lag > 0) {
+          // 定时任务由 GitHub 调度，可能延迟数小时甚至整班不投递，
+          // 所以「没更新」必须在状态条上显式写出来，不能等人自己看日期发现。
+          tagEl.textContent = '数据滞后 ' + lag + ' 天';
+          tagEl.className = 'utl-tag lag';
+          tagEl.title = '本应已到 ' + expectedCutoff() + '，实际截止 ' + meta.dataCutoff;
+          if (dotEl) dotEl.className = 'utl-dot lag';
+        } else {
+          tagEl.textContent = '数据正常';
+          tagEl.className = 'utl-tag ok';
+          tagEl.title = '';
+          if (dotEl) dotEl.className = 'utl-dot ok';
+        }
       }
       applyFutureWarn(meta);
     }
@@ -1878,6 +1922,24 @@
         return;
       }
       el.classList.remove('err');
+
+      // 数据滞后优先于「源表预填脏行」：前者意味着该有的数据没来，
+      // 后者只是源表里多填了几行，严重程度低，不能相互掩盖。
+      const lag = lagDaysOf(meta);
+      if (lag > 0) {
+        const exp = expectedCutoff();
+        // 标签已写「滞后 N 天」，胶囊补上"本应到哪天"，避免两处文案重复
+        el.textContent = '本应已到 ' + exp;
+        el.title = '应已到 ' + exp + '，实际截止 ' + meta.dataCutoff + '（点击查看）';
+        el.onclick = function () {
+          showSyncToast('数据截止 ' + meta.dataCutoff + '，本应已到 ' + exp +
+            '。定时任务由 GitHub 调度，可能出现延迟数小时甚至整班不投递；' +
+            '可点右上角「同步飞书数据」手动补一次。', 'err', 15000);
+        };
+        el.classList.add('show');
+        return;
+      }
+
       const n = Number((meta && meta.futureRecords) || 0);
       if (!n) {
         el.classList.remove('show');

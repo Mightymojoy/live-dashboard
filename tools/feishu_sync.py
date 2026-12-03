@@ -739,18 +739,39 @@ def build_full_date(rec):
     return ""
 
 
-def summarize(result, today=None):
+def expected_cutoff_date(now=None):
+    """「此刻本应已经完整拿到的最后一天」。
+
+    最后一班主播在凌晨 2 点前收工，所以 02:00 之前，昨天还是残缺的，
+    真正完整的最后一天是前天；02:00 之后才是昨天。
+    这个函数是「截止日」与「闸门自愈」的共同基准，只在这里定义一次。
+    """
+    now = now or now_beijing()
+    lag = 1 if now.hour >= SYNC_WINDOW_HOUR else 2
+    return now.date() - datetime.timedelta(days=lag)
+
+
+def summarize(result, today=None, stats=None):
     """返回 (总条数, 数据截止日, 未来日期记录数)。
 
     截止日只统计「不晚于今天」的记录：源表里常有人预填/复制出错成未来日期
     （实测 2026-12-30 那种脏行），若计入会让看板显示"数据截止 12-30"，
     与实际已发生的直播场次不符。这类记录本身保留，只是不参与截止日计算。
+
+    [FIX 20261203] 截止日再收紧到「当天不完整」：原来的上限是今天，于是
+    傍晚才跑成功的班次会把当天没跑完的部分当成完整一天写进截止日。
+    实测 2026-12-02 18:41 那次：摩登新贵女当天只抓到 4 场 / 1.7 万，
+    而正常一天是 13–14 场 / 20 万，页面却显示「数据截止 2026-12-02」。
+    现在上限改为 expected_cutoff_date()，当天记录计入 stats["pendingToday"]，
+    既不参与截止日、也不被当成未来脏行。
     """
     if today is None:
         today = now_beijing().date()
+    complete = expected_cutoff_date()
     total = sum(len(v) for v in result.values())
     cutoff = ""
     future = 0
+    pending = 0
     for recs in result.values():
         for r in recs:
             full = build_full_date(r)
@@ -763,8 +784,13 @@ def summarize(result, today=None):
             if d > today:
                 future += 1
                 continue
+            if d > complete:
+                pending += 1
+                continue
             if full > cutoff:
                 cutoff = full
+    if stats is not None:
+        stats["pendingToday"] = pending
     return total, cutoff, future
 
 
@@ -837,14 +863,22 @@ def compare_records(prev, cur, tol_rel=1e-9):
 # 但内容不完整」这种最难发现的错。低于这个点一律不同步。
 SYNC_WINDOW_HOUR = 2
 
+# 闸门「补跑」的冷却时间：源表若连续几天没人填，截止日会一直落后，
+# 不能因此每 30 分钟就重跑一次全量同步（白烧 runner，日志也吵）。
+SELF_HEAL_COOLDOWN_MIN = 120
+
 
 def schedule_gate():
-    """定时触发的闸门：只有「已过 02:00」且「今天还没成功同步过」才放行。
+    """定时触发的闸门：已过 02:00、且「今天还没同步过或数据仍落后」才放行。
 
-    为什么不在 cron 上直接写死时间：GitHub 的 schedule 实测迟到 7–10 小时
-    且在恶化（11-09 迟 7h32m → 11-11 迟 10h16m）。写 02:00 会在 10:00 落地，
-    早上仍看到前一天的数据；若哪天延迟恢复正常又会在 2:00 前跑，抓到残缺快照。
-    把判断从「设定时刻」搬到「实际时刻」，延迟是多少都不影响正确性。
+    为什么不在 cron 上直接写死时间：GitHub 的 schedule 是 best-effort，
+    实测不仅迟到 7–10 小时，还会整班不投递（2026-12-03 02:00–14:27 一班未跑）。
+    把判断从「设定时刻」搬到「实际时刻」，延迟多少都不影响正确性。
+
+    自愈条件：即使今天已经同步过，只要 dataCutoff 还没跟上
+    expected_cutoff_date()，仍放行补跑。否则一次在傍晚跑成功、抓到当天
+    残缺数据的班次，会把后续所有班次都挡在「今日已同步」之外，
+    要等到第二天才自愈 —— 期间看板一直显示残缺的那一天。
 
     返回 (skip, reason)。
     """
@@ -853,13 +887,40 @@ def schedule_gate():
         return True, "当前北京 %s，早于 %02d:00（当晚最后几场还没录完）" % (
             now.strftime("%H:%M"), SYNC_WINDOW_HOUR)
 
-    stamp = ""
+    meta = {}
     if os.path.exists(META_PATH):
         try:
             with open(META_PATH, encoding="utf-8") as fp:
-                stamp = str((json.load(fp) or {}).get("syncedAt") or "")
+                meta = json.load(fp) or {}
         except (ValueError, OSError):
-            stamp = ""
+            meta = {}
+    stamp = str(meta.get("syncedAt") or "")
+    cutoff_s = str(meta.get("dataCutoff") or "")
+    expect = expected_cutoff_date(now)
+
+    cutoff_d = None
+    if cutoff_s:
+        try:
+            cutoff_d = datetime.date.fromisoformat(cutoff_s[:10])
+        except ValueError:
+            cutoff_d = None
+
+    if cutoff_d is not None and cutoff_d < expect:
+        # 落后允许补跑，但不能把「源表本身没更新」变成每班都重跑一遍全量数据：
+        # 距上次同步不足冷却时间就先等，闸门下一个班次再看。
+        last = None
+        if stamp:
+            try:
+                last = datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M").replace(tzinfo=BEIJING_TZ)
+            except ValueError:
+                last = None
+        if last is not None:
+            waited = (now - last).total_seconds() / 60
+            if waited < SELF_HEAL_COOLDOWN_MIN:
+                return True, "数据截止 %s 落后于应到 %s，但 %.0f 分钟前刚同步过，等下一班再补" % (
+                    cutoff_s, expect.isoformat(), waited)
+        return False, ""
+
     # syncedAt 形如 "2026-11-12 09:43"
     if stamp.startswith(now.strftime("%Y-%m-%d")):
         try:
@@ -867,7 +928,8 @@ def schedule_gate():
         except (IndexError, ValueError):
             hh = -1
         if hh >= SYNC_WINDOW_HOUR:
-            return True, "今天已于 %s 完成同步，今日不再重复" % stamp.split(" ")[1]
+            return True, "今天已于 %s 完成同步，数据截止 %s 已跟上（应到 %s），今日不再重复" % (
+                stamp.split(" ")[1], cutoff_s or "?", expect.isoformat())
     return False, ""
 
 
@@ -906,8 +968,13 @@ def cmd_sync(token, obj_type, obj_token, dry_run=False):
     for line in detail:
         log(line)
 
-    new_total, new_cut, new_future = summarize(result)
+    _stats = {}
+    new_total, new_cut, new_future = summarize(result, stats=_stats)
+    new_pending = int(_stats.get("pendingToday") or 0)
     log("      合计 %d 条 / 截止 %s / %d 个店铺" % (new_total, new_cut, len(result)))
+    if new_pending:
+        log("      [提示] 有 %d 条记录属于今天（尚未跑完），已排除在截止日之外"
+            "—— 保证「数据截止」永远指完整的一天" % new_pending)
     if new_future:
         log("      [提示] 有 %d 条记录日期晚于今天，已排除在截止日之外（可能是源表预填或录入错误）"
             % new_future)
@@ -980,8 +1047,11 @@ def cmd_sync(token, obj_type, obj_token, dry_run=False):
         "syncedAt": now_beijing().strftime("%Y-%m-%d %H:%M"),
         "updatedBy": os.environ.get("SYNC_ACTOR", "本地脚本"),
         "futureRecords": new_future,
+        "pendingToday": new_pending,
         "note": "页面运行时读取本文件，用于显示真实的数据截止时间与同步状态。",
     }
+    if new_pending:
+        meta["pendingNote"] = "另有 %d 条今日记录未跑完，已排除；数据截止始终指完整的一天" % new_pending
     if new_future:
         meta["warning"] = "源表有 %d 条记录日期晚于今天，未计入截止日，请检查是否为预填或录入错误" % new_future
     with open(META_PATH, "w", encoding="utf-8") as fp:
