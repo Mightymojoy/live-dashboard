@@ -67,6 +67,28 @@
     
     .date-range, .time-slot-select { display: flex; align-items: center; gap: 8px; }
     .date-range input, .time-slot-select select { padding: 6px 10px; border: 1px solid #d9d9d9; border-radius: 4px; font-size: 13px; }
+
+    /* 排除日期：只影响统计口径，不改源数据 */
+    .exclude-filter { display: flex; flex-direction: column; gap: 5px; min-width: 320px; flex: 1 1 320px; max-width: 400px; }
+    .exclude-input-row { display: flex; align-items: stretch; }
+    .exclude-input-row input { flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid #d9d9d9; border-right: none; border-radius: 4px 0 0 4px; font-size: 13px; }
+    .exclude-input-row input:focus { outline: none; border-color: #1890ff; }
+    .exclude-input-row input.err { border-color: #f5222d; background: #fff8f8; }
+    .exclude-input-row button { padding: 6px 12px; border: 1px solid #1890ff; background: #1890ff; color: #fff; border-radius: 0 4px 4px 0; cursor: pointer; font-size: 13px; white-space: nowrap; }
+    .exclude-input-row button:hover { background: #40a9ff; border-color: #40a9ff; }
+    .exclude-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 20px; font-size: 12px; }
+    .exclude-none { color: #999; }
+    .ex-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; background: #fff2f0; border: 1px solid #ffccc7; border-radius: 4px; color: #cf1322; font-size: 12px; cursor: pointer; line-height: 1.6; }
+    .ex-chip:hover { background: #ffd8d6; }
+    .ex-chip i { font-style: normal; font-size: 13px; line-height: 1; }
+    .ex-chip.off { background: #f5f5f5; border-color: #e0e0e0; color: #999; }
+    .exclude-note { color: #666; margin-left: 2px; }
+    .exclude-note.muted { color: #aaa; }
+    .exclude-clear { padding: 1px 8px; border: 1px solid #d9d9d9; background: #fff; border-radius: 4px; color: #666; font-size: 12px; cursor: pointer; margin-left: 2px; line-height: 1.6; }
+    .exclude-clear:hover { border-color: #ff4d4f; color: #ff4d4f; background: #fff2f0; }
+    .exclude-msg { display: none; font-size: 12px; color: #d46b08; line-height: 1.4; }
+    .exclude-msg.on { display: block; }
+    .exclude-tip { font-size: 11px; color: #999; line-height: 1.4; }
     
     .search-multi { position: relative; min-width: 150px; }
     .search-multi-input { width: 100%; padding: 6px 10px; border: 1px solid #d9d9d9; border-radius: 4px; cursor: pointer; font-size: 13px; background: #fff; }
@@ -271,6 +293,16 @@
             <option value="">全部时段</option>
           </select>
         </div>
+        <div class="exclude-filter" id="excludeFilter">
+          <div class="exclude-input-row">
+            <input type="text" id="excludeDateInput" autocomplete="off" spellcheck="false"
+              placeholder="排除日期，如 11-14，多日逗号分隔" aria-label="要排除的日期">
+            <button type="button" id="excludeDateAdd">排除</button>
+          </div>
+          <div class="exclude-chips" id="excludeDateChips"><span class="exclude-none">未排除任何日期</span></div>
+          <div class="exclude-msg" id="excludeDateMsg"></div>
+          <div class="exclude-tip">仅在统计时排除，不删除原始数据；点 × 或「清空」即可恢复</div>
+        </div>
         <div class="search-multi" id="anchorFilter">
           <input type="text" class="search-multi-input" placeholder="选择主播（可多选）" readonly>
           <div class="selected-tags"></div>
@@ -431,6 +463,10 @@
       liveActivities: [],
       supervisors: []
     };
+
+    // 排除日期（YYYY-MM-DD 绝对日期）：只在视图层过滤，不修改源数据；清空即可恢复
+    let excludedDates = [];
+    readExcludedFromUrl();
     
     // 对比指标格式映射（用于周期对比表）
     const COMPARE_METRIC_FORMATS = {
@@ -612,7 +648,7 @@
     // 初始化筛选器
     function initFilters() {
       const records = allData[currentShop] || [];
-      if (records.length === 0) return;
+      if (records.length === 0) { renderExcludedDateChips(); return; }
       
       // 获取所有年份并取最新年份（修复：之前用了 years[0] 导致默认日期范围全是旧年）
       const years = [...new Set(records.map(r => r.yearMonth ? r.yearMonth.substring(0, 4) : '2023'))];
@@ -660,6 +696,7 @@
       initSearchMulti('platformFilter', 'platformActivities', records, 'platformActivity');
       initSearchMulti('liveFilter', 'liveActivities', records, 'liveActivity');
       initSearchMulti('supervisorFilter', 'supervisors', records, 'supervisor');
+      renderExcludedDateChips();
     }
     
     // 搜索多选组件
@@ -797,8 +834,25 @@
     });
     
     // 日期变化监听
-    document.getElementById('startDate').addEventListener('change', updateChart);
-    document.getElementById('endDate').addEventListener('change', updateChart);
+    document.getElementById('startDate').addEventListener('change', () => { renderExcludedDateChips(); updateChart(); });
+    document.getElementById('endDate').addEventListener('change', () => { renderExcludedDateChips(); updateChart(); });
+
+    // 排除日期控件事件
+    (function initExcludeDateControls() {
+      const input = document.getElementById('excludeDateInput');
+      const btn = document.getElementById('excludeDateAdd');
+      const chips = document.getElementById('excludeDateChips');
+      if (input) {
+        input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addExcludedFromInput(); } });
+        input.addEventListener('input', () => showExcludeMsg('', false));
+      }
+      if (btn) btn.addEventListener('click', addExcludedFromInput);
+      if (chips) chips.addEventListener('click', e => {
+        if (e.target.closest('#excludeDateClear')) { applyExcludedDates([]); showExcludeMsg('', false); return; }
+        const chip = e.target.closest('[data-ex-date]');
+        if (chip) { applyExcludedDates(excludedDates.filter(d => d !== chip.dataset.exDate)); showExcludeMsg('', false); }
+      });
+    })();
     
     // 对比模式事件
     document.getElementById('enableCompare').addEventListener('change', (e) => {
@@ -1225,6 +1279,16 @@
       html += `<div style="margin-top:8px;font-size:12px;color:#999;text-align:right;">
         绿色↓ = 下降(改善如退款率下降) / 红色↑ = 上升
       </div>`;
+      const mainEx = getMainExcludedSet();
+      if (mainEx.size) {
+        const cmpEx = getCompareExcludedSet();
+        const s1 = parseDateInput(document.getElementById('startDate').value), e1 = parseDateInput(document.getElementById('endDate').value);
+        const s2 = parseDateInput(document.getElementById('startDate2').value), e2 = parseDateInput(document.getElementById('endDate2').value);
+        const equalLen = !!(s1 && e1 && s2 && e2) && exDayDiff(s1, e1) === exDayDiff(s2, e2);
+        html += `<div style="margin-top:4px;font-size:12px;color:#d46b08;text-align:right;">
+          本期已排除 ${mainEx.size} 天；对比期按对应位置同步排除 ${cmpEx.size} 天${equalLen ? '，两边等长可比' : ''}
+        </div>`;
+      }
       
       container.innerHTML = html;
     }
@@ -1273,18 +1337,186 @@
       return `${year}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;
     }
     
+    /* ================= 排除日期（视图层筛选，不改源数据） ================= */
+    function exPad2(n) { return String(n).padStart(2, '0'); }
+
+    function exIsoDay(y, m, d) {
+      if (!(y >= 1990 && y <= 2200) || !(m >= 1 && m <= 12) || !(d >= 1 && d <= 31)) return null;
+      const dt = new Date(y, m - 1, d);
+      if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+      return y + '-' + exPad2(m) + '-' + exPad2(d);
+    }
+
+    // 单日解析：2026-11-14 / 2026/11/14 / 2026.11.14 / 20261114 / 11-14（补默认年份）
+    function exParseDay(str, defYear) {
+      const t = String(str || '').trim();
+      if (!t) return null;
+      let m;
+      if ((m = t.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/))) return exIsoDay(+m[1], +m[2], +m[3]);
+      if ((m = t.match(/^(\d{4})(\d{2})(\d{2})$/))) return exIsoDay(+m[1], +m[2], +m[3]);
+      if ((m = t.match(/^(\d{1,2})[-/.](\d{1,2})$/))) return exIsoDay(+defYear, +m[1], +m[2]);
+      return null;
+    }
+
+    function exDayDiff(a, b) {
+      const pa = a.split('-').map(Number), pb = b.split('-').map(Number);
+      return Math.round((Date.UTC(pb[0], pb[1] - 1, pb[2]) - Date.UTC(pa[0], pa[1] - 1, pa[2])) / 86400000);
+    }
+
+    function exAddDay(ymd, n) {
+      const p = ymd.split('-').map(Number);
+      const dt = new Date(Date.UTC(p[0], p[1] - 1, p[2] + n));
+      return dt.getUTCFullYear() + '-' + exPad2(dt.getUTCMonth() + 1) + '-' + exPad2(dt.getUTCDate());
+    }
+
+    // 一批文本 → { days, bad }：逗号/顿号/空格分隔，支持 a~b 区间（最多 400 天）
+    function exParseDayList(text, defYear) {
+      const days = [], bad = [];
+      String(text || '').split(/[,，、;；\s]+/).forEach(raw => {
+        const t = raw.trim();
+        if (!t) return;
+        const seg = t.split(/[~～至]/).map(x => x.trim()).filter(Boolean);
+        if (seg.length > 2) { bad.push(t); return; }
+        const a = exParseDay(seg[0], defYear);
+        if (!a) { bad.push(t); return; }
+        if (seg.length === 1) { days.push(a); return; }
+        const b = exParseDay(seg[1], defYear);
+        if (!b) { bad.push(t); return; }
+        const lo = a <= b ? a : b, hi = a <= b ? b : a;
+        if (exDayDiff(lo, hi) > 400) { bad.push(t); return; }
+        for (let d = lo; d <= hi; d = exAddDay(d, 1)) days.push(d);
+      });
+      return { days, bad };
+    }
+
+    function getDataDateBounds() {
+      let min = null, max = null;
+      Object.keys(allData || {}).forEach(shop => {
+        (allData[shop] || []).forEach(r => {
+          if (!r || !r.date || !r.yearMonth) return;
+          const full = r.yearMonth.slice(0, 4) + '-' + r.date;
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(full)) return;
+          if (!min || full < min) min = full;
+          if (!max || full > max) max = full;
+        });
+      });
+      return { min, max };
+    }
+
+    // 本期生效的排除日（必须落在当前日期区间内）
+    function getMainExcludedSet() {
+      const s = parseDateInput(document.getElementById('startDate').value);
+      const e = parseDateInput(document.getElementById('endDate').value);
+      const set = new Set();
+      excludedDates.forEach(d => { if ((!s || d >= s) && (!e || d <= e)) set.add(d); });
+      return set;
+    }
+
+    // 对比期：把本期排除日按「第 n 天」映射到对比期对应位置，两边等长可比
+    function getCompareExcludedSet(customStart, customEnd) {
+      const s = parseDateInput(document.getElementById('startDate').value);
+      const e = parseDateInput(document.getElementById('endDate').value);
+      const s2 = customStart || parseDateInput(document.getElementById('startDate2').value);
+      const e2 = customEnd || parseDateInput(document.getElementById('endDate2').value);
+      const set = new Set();
+      if (!s || !s2 || !e2) return set;
+      excludedDates.forEach(d => {
+        if (d < s || (e && d > e)) return;
+        const mapped = exAddDay(s2, exDayDiff(s, d));
+        if (mapped >= s2 && mapped <= e2) set.add(mapped);
+      });
+      return set;
+    }
+
+    function readExcludedFromUrl() {
+      try {
+        const raw = new URLSearchParams(location.search).get('ex');
+        if (!raw) return;
+        const list = raw.split(',').map(s => s.trim()).filter(s => /^\d{4}-\d{2}-\d{2}$/.test(s) && exParseDay(s, 0));
+        if (list.length) excludedDates = [...new Set(list)].sort();
+      } catch (e) { /* ignore */ }
+    }
+
+    function syncExcludedToUrl() {
+      try {
+        const u = new URL(location.href);
+        if (excludedDates.length) u.searchParams.set('ex', excludedDates.join(','));
+        else u.searchParams.delete('ex');
+        history.replaceState(null, '', u.toString());
+      } catch (e) { /* file:// 下忽略 */ }
+    }
+
+    function renderExcludedDateChips() {
+      const host = document.getElementById('excludeDateChips');
+      if (!host) return;
+      if (!excludedDates.length) { host.innerHTML = '<span class="exclude-none">未排除任何日期</span>'; return; }
+      const s = parseDateInput(document.getElementById('startDate').value);
+      const e = parseDateInput(document.getElementById('endDate').value);
+      let inCnt = 0, outCnt = 0, html = '';
+      excludedDates.forEach(d => {
+        const active = (!s || d >= s) && (!e || d <= e);
+        if (active) inCnt++; else outCnt++;
+        const tip = active ? ('点击取消排除 ' + d) : (d + ' 不在当前日期区间，暂不生效；点击移除');
+        html += '<button type="button" class="ex-chip' + (active ? '' : ' off') + '" data-ex-date="' + d + '" title="' + tip + '">' + d.slice(5).replace('-', '/') + '<i>×</i></button>';
+      });
+      if (inCnt) html += '<span class="exclude-note">已排除 ' + inCnt + ' 天</span>';
+      if (outCnt) html += '<span class="exclude-note muted">另 ' + outCnt + ' 天不在当前区间</span>';
+      html += '<button type="button" class="exclude-clear" id="excludeDateClear">清空</button>';
+      host.innerHTML = html;
+    }
+
+    function showExcludeMsg(text, isErr) {
+      const el = document.getElementById('excludeDateMsg');
+      if (el) { el.textContent = text || ''; el.classList.toggle('on', !!text); }
+      const input = document.getElementById('excludeDateInput');
+      if (input) input.classList.toggle('err', !!isErr && !!text);
+    }
+
+    function applyExcludedDates(list) {
+      const bounds = getDataDateBounds();
+      excludedDates = [...new Set((list || []).filter(d => d && (!bounds.min || d >= bounds.min) && (!bounds.max || d <= bounds.max)))].sort();
+      syncExcludedToUrl();
+      renderExcludedDateChips();
+      updateChart();
+    }
+
+    function addExcludedFromInput() {
+      const input = document.getElementById('excludeDateInput');
+      if (!input) return;
+      const txt = input.value.trim();
+      if (!txt) return;
+      const defYear = Number((document.getElementById('endDate').value || '').slice(0, 4)) || new Date().getFullYear();
+      const { days, bad } = exParseDayList(txt, defYear);
+      const bounds = getDataDateBounds();
+      const inBounds = days.filter(d => (!bounds.min || d >= bounds.min) && (!bounds.max || d <= bounds.max));
+      const outside = days.length - inBounds.length;
+      const msgs = [];
+      if (bad.length) msgs.push('无法识别「' + bad.join('、') + '」');
+      if (outside) msgs.push(outside + ' 天不在数据范围 ' + (bounds.min || '') + ' ~ ' + (bounds.max || '') + ' 内，已忽略');
+      if (inBounds.length) {
+        const before = excludedDates.length;
+        applyExcludedDates([...excludedDates, ...inBounds]);
+        if (excludedDates.length === before) msgs.push('这些日期已在排除列表中');
+        input.value = '';
+      }
+      showExcludeMsg(msgs.join('；'), msgs.length > 0);
+    }
+    /* ================= 排除日期 END ================= */
+
     // 通用：按所有筛选条件过滤记录（支持自定义日期范围）
     function filterRecordsAll(records, customStartDate, customEndDate) {
       const startEl = document.getElementById('startDate');
       const endEl = document.getElementById('endDate');
       const startFullDate = customStartDate || parseDateInput(startEl.value);
       const endFullDate = customEndDate || parseDateInput(endEl.value);
-      
+      const exSet = (customStartDate || customEndDate) ? getCompareExcludedSet(customStartDate, customEndDate) : getMainExcludedSet();
+
       return records.filter(r => {
         if (!r.date || !r.yearMonth) return false;
         const fullDate = `${r.yearMonth.slice(0, 4)}-${r.date}`;
         if (startFullDate && fullDate < startFullDate) return false;
         if (endFullDate && fullDate > endFullDate) return false;
+        if (exSet.has(fullDate)) return false;
         // 时段筛选
         if (selectedTimeSlot && r.timeSlot !== selectedTimeSlot) return false;
         // 主播筛选
