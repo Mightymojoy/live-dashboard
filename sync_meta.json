@@ -2,10 +2,11 @@
   "status": "ok",
   "source": "飞书知识库",
   "dataCutoff": "2026-12-27",
-  "recordCount": 8942,
-  "syncedAt": "2026-12-28 05:22",
+  "recordCount": 8949,
+  "syncedAt": "2026-12-28 15:46",
   "updatedBy": "GitHub Actions",
   "futureRecords": 0,
-  "pendingToday": 0,
-  "note": "页面运行时读取本文件，用于显示真实的数据截止时间与同步状态。"
+  "pendingToday": 7,
+  "note": "页面运行时读取本文件，用于显示真实的数据截止时间与同步状态。",
+  "pendingNote": "另有 7 条今日记录未跑完，已排除；数据截止始终指完整的一天"
 }
