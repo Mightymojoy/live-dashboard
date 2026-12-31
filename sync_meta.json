@@ -1,9 +1,9 @@
 {
   "status": "ok",
   "source": "飞书知识库",
-  "dataCutoff": "2026-12-30",
-  "recordCount": 8991,
-  "syncedAt": "2026-12-31 05:38",
+  "dataCutoff": "2026-12-31",
+  "recordCount": 9006,
+  "syncedAt": "2027-01-01 07:25",
   "updatedBy": "GitHub Actions",
   "futureRecords": 0,
   "pendingToday": 0,
